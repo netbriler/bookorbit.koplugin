@@ -205,7 +205,27 @@ function BookOrbitApi.new(opts)
         plugin_version = opts.plugin_version,
         background_requests = opts.background_requests == true,
         proxy = opts.proxy,
+        token = opts.token,
+        cf_access_client_id = opts.cf_access_client_id,
+        cf_access_client_secret = opts.cf_access_client_secret,
     }, BookOrbitApi)
+end
+
+-- Credentials for every request: a bearer token from the Second Brain server
+-- config when present, otherwise the original username and md5 key, plus an
+-- optional Cloudflare Access service token.
+function BookOrbitApi:applyAuthHeaders(headers)
+    if self.token then
+        headers["Authorization"] = "Bearer " .. self.token
+    else
+        headers["x-auth-user"] = self.username
+        headers["x-auth-key"] = self.userkey
+    end
+    if self.cf_access_client_id and self.cf_access_client_secret then
+        headers["CF-Access-Client-Id"] = self.cf_access_client_id
+        headers["CF-Access-Client-Secret"] = self.cf_access_client_secret
+    end
+    return headers
 end
 
 -- Resolves the HTTP proxy for a target URL.
@@ -261,11 +281,9 @@ function BookOrbitApi:requestBlocking(method, path, body, extra_headers)
         url = initial_url,
         method = method,
         redirect = false,
-        headers = {
+        headers = self:applyAuthHeaders({
             ["accept"] = "application/json",
-            ["x-auth-user"] = self.username,
-            ["x-auth-key"] = self.userkey,
-        },
+        }),
     }
 
     for name, value in pairs(extra_headers or {}) do
@@ -456,12 +474,10 @@ function BookOrbitApi:downloadBlocking(path, local_path, opts)
             method = "GET",
             sink = sink,
             redirect = false,
-            headers = {
+            headers = self:applyAuthHeaders({
                 ["accept"] = opts.accept or "application/octet-stream",
                 ["Accept-Encoding"] = "identity",
-                ["x-auth-user"] = self.username,
-                ["x-auth-key"] = self.userkey,
-            },
+            }),
         }
 
         request.proxy = self:getProxy(current_url)

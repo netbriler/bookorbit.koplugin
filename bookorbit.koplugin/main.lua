@@ -14,6 +14,7 @@ controller is split across mixins installed below: bookorbit_main_menu
 kosync mirror) and bookorbit_updater (self-update checks and apply).
 ]]
 
+local DataStorage = require("datastorage")
 local Device = require("device")
 local Dispatcher = require("dispatcher")
 local InfoMessage = require("ui/widget/infomessage")
@@ -48,7 +49,7 @@ local BookOrbitProgressSync = require("bookorbit_progress_sync")
 local BookOrbitSweep = require("bookorbit_sweep")
 local BookOrbitUpdater = require("bookorbit_updater")
 
-local PLUGIN_VERSION = "1.7.0"
+local PLUGIN_VERSION = "1.7.0-sb.1"
 
 local SYNC_STRATEGY = {
     PROMPT = 1,
@@ -177,6 +178,7 @@ function BookOrbit:init()
     end
 
     self:applyProvision()
+    self:applyServerConfig()
 
     if self.settings.auto_sync and Device:hasSeamlessWifiToggle() and G_reader_settings:readSetting("wifi_enable_action") ~= "turn_on" then
         self.settings.auto_sync = false
@@ -191,6 +193,56 @@ function BookOrbit:init()
         self:requestLifecycleOutboxDrain("startup")
         self:requestUpdateCheck(false, "startup")
     end)
+end
+
+local SERVER_CONFIG_FILE = "bookorbit_server.lua"
+
+-- Second Brain fork: a persistent connection file placed over SSH in
+-- KOReader's settings directory, read on every start and never deleted:
+--
+--   return {
+--       server_url = "https://example.com/secret-path",
+--       token = "...",                      -- sent as Authorization: Bearer
+--       cf_access_client_id = "...",        -- optional Cloudflare Access
+--       cf_access_client_secret = "...",    -- service token
+--   }
+--
+-- While it is present it replaces the username and password login.
+function BookOrbit:applyServerConfig()
+    local path = DataStorage:getSettingsDir() .. "/" .. SERVER_CONFIG_FILE
+    local chunk = loadfile(path)
+    if not chunk then return end
+
+    setfenv(chunk, {})
+    local ok, config = pcall(chunk)
+    if not ok or type(config) ~= "table" then
+        logger.warn("BookOrbit: ignoring unreadable server config", path)
+        return
+    end
+
+    local server_url = BookOrbitApi.normalizeServerUrl(config.server_url)
+    if not server_url or type(config.token) ~= "string" or config.token == "" then
+        logger.warn("BookOrbit: ignoring incomplete server config", path)
+        return
+    end
+
+    local cf_id = type(config.cf_access_client_id) == "string" and config.cf_access_client_id ~= "" and config.cf_access_client_id or nil
+    local cf_secret = type(config.cf_access_client_secret) == "string" and config.cf_access_client_secret ~= "" and config.cf_access_client_secret or nil
+    self.server_config = {
+        token = config.token,
+        cf_access_client_id = cf_id and cf_secret and cf_id or nil,
+        cf_access_client_secret = cf_id and cf_secret and cf_secret or nil,
+    }
+
+    -- The login fields only mark the plugin as signed in; requests carry the token.
+    local userkey = md5(config.token)
+    if self.settings.server_url ~= server_url or self.settings.userkey ~= userkey then
+        self.settings.server_url = server_url
+        self.settings.username = "token"
+        self.settings.userkey = userkey
+        G_reader_settings:flush()
+        logger.info("BookOrbit: applied server config", path)
+    end
 end
 
 local PROVISION_FILE = "bookorbit_provision.lua"
@@ -248,6 +300,9 @@ function BookOrbit:apiOpts(background_requests)
         device_model = Device.model,
         plugin_version = PLUGIN_VERSION,
         background_requests = background_requests == true,
+        token = self.server_config and self.server_config.token or nil,
+        cf_access_client_id = self.server_config and self.server_config.cf_access_client_id or nil,
+        cf_access_client_secret = self.server_config and self.server_config.cf_access_client_secret or nil,
     }
 end
 
