@@ -601,6 +601,13 @@ local function libraryEntry(ctx, file)
     end
     if not title then
         title = file:gsub(".*/", ""):gsub("%.[^.]+$", "")
+        -- A file named "Title - Author, Author" names its authors too; split at
+        -- the last " - " so a dash inside the title stays in the title.
+        local head, tail = title:match("^(.+) %- ([^-]+)$")
+        if head and tail and not authors then
+            title = head
+            authors = tail:gsub("%s*,%s*", "\n")
+        end
     end
     ctx.candidates[md5] = { file = file, source = "file", title = title, authors = authors }
 end
