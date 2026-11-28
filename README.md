@@ -20,7 +20,9 @@
 - Requests authenticate with `Authorization: Bearer <token>` instead of the username and md5 password, and carry
   `CF-Access-Client-Id` / `CF-Access-Client-Secret` when the service token is set. Without the file the plugin logs
   in as before.
-- A full sync also scans the home folder and sends every book file, opened or not (title and authors from the
+- A full sync also scans KOReader's home folder and, on a Kindle, /mnt/us/documents, and sends every book file
+  (KFX and AZW included even when KOReader cannot open them), opened or not; titles and authors come from the
+  Kindle's own catalog (/var/local/cc.db) when it has the file (title and authors from the
   CoverBrowser cache, else the file name), so the whole library reaches the server, not only books with statistics.
 - The upstream mirror sync workflow is removed, so the fork is never overwritten.
 

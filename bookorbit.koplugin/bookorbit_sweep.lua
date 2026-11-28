@@ -540,18 +540,45 @@ end
 -- same partial MD5 KOReader gives the file once it is opened, cached in the
 -- plugin state so later runs only hash new files. Title and authors come from
 -- the CoverBrowser cache when it has the file, otherwise from the file name.
-local function libraryRoot()
+-- KOReader's home folder and the device's own documents folder (the Kindle
+-- library in /mnt/us/documents), without duplicates or nested repeats.
+local function libraryRoots()
+    local candidates = {}
     local home = G_reader_settings and G_reader_settings:readSetting("home_dir")
-    if not home or home == "" then
-        local ok, Device = pcall(require, "device")
-        home = ok and Device.home_dir or nil
+    if home and home ~= "" then table.insert(candidates, home) end
+    local ok, Device = pcall(require, "device")
+    if ok and Device.home_dir then table.insert(candidates, Device.home_dir) end
+    if ok and Device:isKindle() then table.insert(candidates, "/mnt/us/documents") end
+
+    local roots = {}
+    for _, path in ipairs(candidates) do
+        path = path:gsub("/+$", "")
+        if lfs.attributes(path, "mode") == "directory" then
+            local covered = false
+            for _, root in ipairs(roots) do
+                if path == root or path:sub(1, #root + 1) == root .. "/" then covered = true end
+            end
+            if not covered then
+                for i = #roots, 1, -1 do
+                    if roots[i]:sub(1, #path + 1) == path .. "/" then table.remove(roots, i) end
+                end
+                table.insert(roots, path)
+            end
+        end
     end
-    if home and lfs.attributes(home, "mode") == "directory" then return home end
-    return nil
+    return roots
 end
 
-local function listLibraryFiles(root, has_provider)
-    local files, dirs = {}, { root }
+-- E-book formats of the Kindle library, sent even when KOReader cannot open
+-- them (KFX, DRM-protected AZW): they still belong to the library.
+local KINDLE_FORMATS = {
+    azw = true, azw1 = true, azw3 = true, azw4 = true, kfx = true, mobi = true, prc = true, pobi = true,
+    epub = true, pdf = true, fb2 = true, djvu = true, cbz = true, txt = true,
+}
+
+local function listLibraryFiles(roots, has_provider)
+    local files, dirs = {}, {}
+    for _, root in ipairs(roots) do table.insert(dirs, root) end
     while #dirs > 0 do
         local dir = table.remove(dirs)
         local ok, iter, dir_obj = pcall(lfs.dir, dir)
@@ -562,7 +589,7 @@ local function listLibraryFiles(root, has_provider)
                     local mode = lfs.attributes(path, "mode")
                     if mode == "directory" then
                         if not name:match("%.sdr$") then table.insert(dirs, path) end
-                    elseif mode == "file" and has_provider(path) then
+                    elseif mode == "file" and (KINDLE_FORMATS[(name:match("%.([^.]+)$") or ""):lower()] or has_provider(path)) then
                         table.insert(files, path)
                     end
                 end
@@ -571,6 +598,59 @@ local function listLibraryFiles(root, has_provider)
     end
     table.sort(files)
     return files
+end
+
+-- The Kindle's own content catalog knows the title and authors of every book
+-- in its library, KFX included, which KOReader cannot read. Read-only, once
+-- per sweep, keyed by file path.
+local KINDLE_CATALOG = "/var/local/cc.db"
+
+local function kindleCatalog()
+    if lfs.attributes(KINDLE_CATALOG, "mode") ~= "file" then return nil end
+    local sq3_ok, SQ3 = pcall(require, "lua-ljsqlite3/init")
+    local json_ok, rapidjson = pcall(require, "rapidjson")
+    if not sq3_ok then return nil end
+    local ok, conn = pcall(SQ3.open, KINDLE_CATALOG, "ro")
+    if not ok or not conn then return nil end
+    local catalog = {}
+    local read_ok, err = pcall(function()
+        local stmt = conn:prepare("SELECT p_location, p_titles_0_nominal, j_credits FROM Entries"
+            .. " WHERE p_location LIKE '/mnt/us/%' AND p_titles_0_nominal IS NOT NULL;")
+        local res = stmt:resultset("i")
+        stmt:close()
+        if not res then return end
+        for i = 1, #res[1] do
+            local authors = {}
+            if json_ok and type(res[3][i]) == "string" then
+                local decoded_ok, credits = pcall(rapidjson.decode, res[3][i])
+                if decoded_ok and type(credits) == "table" then
+                    for _, credit in ipairs(credits) do
+                        local name = type(credit) == "table" and type(credit.name) == "table" and credit.name.display
+                        if type(name) == "string" and name ~= "" and (credit.kind == nil or credit.kind == "Author") then
+                            table.insert(authors, name)
+                        end
+                    end
+                end
+            end
+            catalog[res[1][i]] = { title = res[2][i], authors = #authors > 0 and table.concat(authors, "\n") or nil }
+        end
+    end)
+    pcall(conn.close, conn)
+    if not read_ok then logger.warn("BookOrbit: cannot read the Kindle catalog:", err) end
+    return catalog
+end
+
+-- Titles from downloads and file names carry tails like " (Z-Library)" and
+-- " (Author Name)"; the device catalog keeps them too.
+local function cleanTitle(title)
+    title = title:gsub("%s*%(Z%-Library%)%s*$", ""):gsub("%s*_Z%-Library_%s*$", "")
+    title = title:gsub("%s*%([^()]+%)%s*$", function(tail)
+        -- Drop a trailing "(Name Surname)" but keep "(2nd Edition)" and the like.
+        local inner = tail:match("%(([^()]+)%)")
+        if inner and not inner:find("%d") and #inner < 60 then return "" end
+        return tail
+    end)
+    return title
 end
 
 local function libraryEntry(ctx, file)
@@ -592,7 +672,12 @@ local function libraryEntry(ctx, file)
     end
 
     local title, authors
-    if ctx.book_info_manager then
+    local catalog_entry = ctx.kindle_catalog and ctx.kindle_catalog[file]
+    if catalog_entry then
+        title = cleanTitle(catalog_entry.title)
+        authors = catalog_entry.authors
+    end
+    if not title and ctx.book_info_manager then
         local ok, info = pcall(ctx.book_info_manager.getBookInfo, ctx.book_info_manager, file, false)
         if ok and type(info) == "table" then
             if type(info.title) == "string" and info.title ~= "" then title = info.title end
@@ -600,25 +685,32 @@ local function libraryEntry(ctx, file)
         end
     end
     if not title then
+        -- Kindle names its books "Title_ASIN" or "Title_ASIN_EBOK"; drop that tail.
         title = file:gsub(".*/", ""):gsub("%.[^.]+$", "")
+        title = title:gsub("_%u%u%u%u$", ""):gsub("_[%u%d]+$", function(tail)
+            return (#tail == 11 or #tail == 33) and "" or tail
+        end)
+        title = cleanTitle(title)
     end
     ctx.candidates[md5] = { file = file, source = "file", title = title, authors = authors }
 end
 
 local function stepEnumerateLibrary(ctx)
-    local root = libraryRoot()
-    local registry_ok, DocumentRegistry = pcall(require, "document/documentregistry")
-    if not root or not registry_ok then
+    local roots = libraryRoots()
+    if #roots == 0 then
         return step(ctx, ctx.steps.match)
     end
+    local registry_ok, DocumentRegistry = pcall(require, "document/documentregistry")
     local info_ok, BookInfoManager = pcall(require, "bookinfomanager")
     ctx.book_info_manager = info_ok and BookInfoManager or nil
+    ctx.kindle_catalog = kindleCatalog()
 
-    local files = listLibraryFiles(root, function(path)
+    local files = listLibraryFiles(roots, function(path)
+        if not registry_ok then return false end
         local ok, provider = pcall(DocumentRegistry.hasProvider, DocumentRegistry, path)
         return ok and provider
     end)
-    logger.info("BookOrbit: library scan found", #files, "book files in", root)
+    logger.info("BookOrbit: library scan found", #files, "book files in", table.concat(roots, ", "))
 
     forEachChunk(ctx, files, libraryEntry, {
         elapsed_key = "enumerate_ms",
@@ -627,6 +719,7 @@ local function stepEnumerateLibrary(ctx)
         end,
     }, function()
         ctx.book_info_manager = nil
+        ctx.kindle_catalog = nil
         step(ctx, ctx.steps.match)
     end)
 end
