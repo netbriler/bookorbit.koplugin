@@ -573,6 +573,40 @@ local function listLibraryFiles(root, has_provider)
     return files
 end
 
+-- Title and authors from an EPUB's package document (dc:title, dc:creator),
+-- for files the CoverBrowser cache has not seen. Reads only container.xml and
+-- the OPF from the archive; returns nil when anything is missing.
+local function xmlText(value)
+    value = value:gsub("<!%[CDATA%[(.-)%]%]>", "%1"):gsub("<[^>]+>", "")
+    value = value:gsub("&lt;", "<"):gsub("&gt;", ">"):gsub("&quot;", '"'):gsub("&apos;", "'"):gsub("&amp;", "&")
+    return util.trim(value)
+end
+
+local function epubMetadata(file)
+    local ok, Archiver = pcall(require, "ffi/archiver")
+    if not ok then return nil end
+    local reader = Archiver.Reader:new()
+    if not reader:open(file) then return nil end
+    local title, authors
+    pcall(function()
+        for _ in reader:iterate() do end
+        local container = reader:extractToMemory("META-INF/container.xml")
+        local opf_path = container and container:match('full%-path%s*=%s*"([^"]+)"')
+        local opf = opf_path and reader:extractToMemory(opf_path)
+        if not opf then return end
+        local raw_title = opf:match("<dc:title[^>]*>(.-)</dc:title>")
+        if raw_title and xmlText(raw_title) ~= "" then title = xmlText(raw_title) end
+        local names = {}
+        for creator in opf:gmatch("<dc:creator[^>]*>(.-)</dc:creator>") do
+            local name = xmlText(creator)
+            if name ~= "" then table.insert(names, name) end
+        end
+        if #names > 0 then authors = table.concat(names, "\n") end
+    end)
+    pcall(reader.close, reader)
+    return title, authors
+end
+
 local function libraryEntry(ctx, file)
     local md5 = ctx.state.files[file]
     if not md5 then
@@ -599,15 +633,11 @@ local function libraryEntry(ctx, file)
             if type(info.authors) == "string" and info.authors ~= "" then authors = info.authors end
         end
     end
+    if not title and file:lower():match("%.epub$") then
+        title, authors = epubMetadata(file)
+    end
     if not title then
         title = file:gsub(".*/", ""):gsub("%.[^.]+$", "")
-        -- A file named "Title - Author, Author" names its authors too; split at
-        -- the last " - " so a dash inside the title stays in the title.
-        local head, tail = title:match("^(.+) %- ([^-]+)$")
-        if head and tail and not authors then
-            title = head
-            authors = tail:gsub("%s*,%s*", "\n")
-        end
     end
     ctx.candidates[md5] = { file = file, source = "file", title = title, authors = authors }
 end
