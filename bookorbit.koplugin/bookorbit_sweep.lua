@@ -33,6 +33,7 @@ local _ = require("gettext")
 local BookOrbitAnnotations = require("bookorbit_annotations")
 local BookOrbitBookmarks = require("bookorbit_bookmarks")
 local BookOrbitApi = require("bookorbit_api")
+local BookOrbitCapabilities = require("bookorbit_capabilities")
 local BookOrbitHighlightSummary = require("bookorbit_highlight_summary")
 local BookOrbitQueue = require("bookorbit_queue")
 local BookOrbitSidecar = require("bookorbit_sidecar")
@@ -1287,7 +1288,7 @@ end
 -- Phase 7: bulk progress for matched books whose sidecar percent changed.
 local function stepProgressNext(ctx)
     if ctx.progress_items:isEmpty() then
-        step(ctx, ctx.steps.done)
+        step(ctx, ctx.steps.files)
         return
     end
 
@@ -1328,6 +1329,70 @@ local function stepProgressNext(ctx)
     end
 
     step(ctx, ctx.steps.progressNext)
+end
+
+-- Second Brain fork, phase 7b: upload the book files the server has no copy
+-- of. Every matched book with a file on the device is offered; the server
+-- answers which it lacks, and each is uploaded once, one at a time.
+local MISSING_FILES_BATCH = 500
+
+local function stepFiles(ctx)
+    if BookOrbitCapabilities.supports(ctx.client, "fileUpload") ~= true then
+        return step(ctx, ctx.steps.done)
+    end
+    local paths = {}
+    for md5, cand in pairs(ctx.candidates or {}) do
+        if cand.file and ctx.state:getBook(md5) then paths[md5] = cand.file end
+    end
+    for md5, book in pairs(ctx.state.books or {}) do
+        if not paths[md5] and book.file then paths[md5] = book.file end
+    end
+    local hashes = {}
+    for md5, path in pairs(paths) do
+        if lfs.attributes(path, "mode") == "file" then table.insert(hashes, md5) end
+    end
+    table.sort(hashes)
+
+    ctx.upload_queue = BookOrbitQueue.new()
+    ctx.upload_total = 0
+    for i = 1, #hashes, MISSING_FILES_BATCH do
+        local batch = {}
+        for j = i, math.min(i + MISSING_FILES_BATCH - 1, #hashes) do table.insert(batch, hashes[j]) end
+        local body, err = ctx.client:missingFiles(batch)
+        if aborted(ctx) then return end
+        if not body then
+            if isAuthError(err) then return finish(ctx, "auth") end
+            logger.warn("BookOrbit: missing files check failed:", err)
+            ctx.had_errors = true
+            return step(ctx, ctx.steps.done)
+        end
+        for _, md5 in ipairs(body.missing or {}) do
+            if paths[md5] then
+                ctx.upload_queue:push({ md5 = md5, path = paths[md5] })
+                ctx.upload_total = ctx.upload_total + 1
+            end
+        end
+    end
+    ctx.upload_done = 0
+    logger.info("BookOrbit: uploading", ctx.upload_total, "book files")
+    step(ctx, ctx.steps.filesNext)
+end
+
+local function stepFilesNext(ctx)
+    local item = ctx.upload_queue:pop()
+    if not item then return step(ctx, ctx.steps.done) end
+    ctx.upload_done = ctx.upload_done + 1
+    setProgress(ctx, T(_("BookOrbit sync: uploading books (%1/%2)"), ctx.upload_done, ctx.upload_total), true)
+    local body, err = ctx.client:uploadFile(item.md5, item.path)
+    if aborted(ctx) then return end
+    if not body then
+        if isAuthError(err) then return finish(ctx, "auth") end
+        logger.warn("BookOrbit: book upload failed:", item.path, err)
+        ctx.had_errors = true
+    else
+        ctx.counts.files_uploaded = (ctx.counts.files_uploaded or 0) + 1
+    end
+    step(ctx, ctx.steps.filesNext)
 end
 
 -- Phase 8: commit per-book sidecar watermarks for fully acked books, record
@@ -1457,6 +1522,8 @@ function BookOrbitSweep.run(opts)
         annotationsLegacyNext = stepAnnotationsLegacyNext,
         statesNext = stepStatesNext,
         progressNext = stepProgressNext,
+        files = stepFiles,
+        filesNext = stepFilesNext,
         done = stepDone,
     }
     active_ctx = ctx

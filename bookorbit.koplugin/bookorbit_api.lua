@@ -676,6 +676,60 @@ function BookOrbitApi:bulkProgress(items)
     return self:request("POST", "/koreader/plugin/progress", self:withDevice({ items = items }))
 end
 
+-- Second Brain fork: book files the server holds no copy of, and their upload.
+function BookOrbitApi:missingFiles(hashes)
+    return self:request("POST", "/koreader/plugin/files/missing", self:withDevice({ hashes = hashes }))
+end
+
+-- Streams one book file from disk as the body of a PUT; the server checks it
+-- against the KOReader hash in the path before keeping it.
+function BookOrbitApi:uploadFileBlocking(md5, path)
+    local handle, open_err = io.open(path, "rb")
+    if not handle then return nil, tostring(open_err or "open_error") end
+    local size = handle:seek("end")
+    handle:seek("set", 0)
+    if not size or size <= 0 then
+        handle:close()
+        return nil, "empty_file"
+    end
+    local sink = {}
+    local request = {
+        url = self.server_url .. "/koreader/plugin/files/" .. md5,
+        method = "PUT",
+        redirect = false,
+        source = ltn12.source.file(handle),
+        sink = ltn12.sink.table(sink),
+        headers = self:applyAuthHeaders({
+            ["accept"] = "application/json",
+            ["Content-Type"] = "application/octet-stream",
+            ["Content-Length"] = tostring(size),
+            ["X-Bookorbit-Filename"] = util.urlEncode(path:gsub(".*/", "")),
+        }),
+    }
+    request.proxy = self:getProxy(request.url)
+    socketutil:set_timeout(socketutil.FILE_BLOCK_TIMEOUT, socketutil.FILE_TOTAL_TIMEOUT)
+    local code, _, status = socket.skip(1, sendHttpRequest(request))
+    socketutil:reset_timeout()
+    if type(code) ~= "number" then
+        return nil, tostring(status or code or "network_error")
+    end
+    local decoded, decode_err = decodeResponse(sink)
+    if code < 200 or code >= 300 then return nil, code, decoded end
+    if decode_err then return nil, decode_err end
+    return decoded or {}
+end
+
+function BookOrbitApi:uploadFile(md5, path)
+    if not self:canForkSubprocess() then
+        return self:uploadFileBlocking(md5, path)
+    end
+    local completed, result = self:runInSubprocess(function()
+        return self:uploadFileBlocking(md5, path)
+    end)
+    if not completed then return nil, "cancelled" end
+    return result.body, result.err, result.errbody
+end
+
 function BookOrbitApi:sweepComplete(counts)
     return self:request("POST", "/koreader/plugin/sweeps", self:withDevice({
         booksMatched = counts.books_matched or 0,

@@ -22,6 +22,8 @@
   in as before.
 - A full sync also scans the home folder and sends every book file, opened or not (title and authors from the
   CoverBrowser cache, else the file name), so the whole library reaches the server, not only books with statistics.
+- A full sync uploads each book file the server has no copy of (`POST plugin/files/missing`, then
+  `PUT plugin/files/<partial md5>`), when the server advertises the `fileUpload` capability.
 - The upstream mirror sync workflow is removed, so the fork is never overwritten.
 
 ---
