@@ -530,6 +530,103 @@ local function stepEnumerateHistory(ctx)
         elapsed_key = "enumerate_ms",
     }, function()
         ctx.history_lookup = nil
+        step(ctx, ctx.steps.enumerateLibrary)
+    end)
+end
+
+-- Second Brain fork, phase 1d: every book file in the home folder, opened or
+-- not. Upstream only knows books with statistics or a history entry, so a
+-- book never opened on the device never reached the server. The digest is the
+-- same partial MD5 KOReader gives the file once it is opened, cached in the
+-- plugin state so later runs only hash new files. Title and authors come from
+-- the CoverBrowser cache when it has the file, otherwise from the file name.
+local function libraryRoot()
+    local home = G_reader_settings and G_reader_settings:readSetting("home_dir")
+    if not home or home == "" then
+        local ok, Device = pcall(require, "device")
+        home = ok and Device.home_dir or nil
+    end
+    if home and lfs.attributes(home, "mode") == "directory" then return home end
+    return nil
+end
+
+local function listLibraryFiles(root, has_provider)
+    local files, dirs = {}, { root }
+    while #dirs > 0 do
+        local dir = table.remove(dirs)
+        local ok, iter, dir_obj = pcall(lfs.dir, dir)
+        if ok then
+            for name in iter, dir_obj do
+                if name ~= "." and name ~= ".." and name:sub(1, 1) ~= "." then
+                    local path = dir .. "/" .. name
+                    local mode = lfs.attributes(path, "mode")
+                    if mode == "directory" then
+                        if not name:match("%.sdr$") then table.insert(dirs, path) end
+                    elseif mode == "file" and has_provider(path) then
+                        table.insert(files, path)
+                    end
+                end
+            end
+        end
+    end
+    table.sort(files)
+    return files
+end
+
+local function libraryEntry(ctx, file)
+    local md5 = ctx.state.files[file]
+    if not md5 then
+        local started = nowMs()
+        local ok, computed = pcall(util.partialMD5, file)
+        ctx.timing.partial_md5_ms = ctx.timing.partial_md5_ms + elapsedMs(started)
+        ctx.timing.partial_md5_count = ctx.timing.partial_md5_count + 1
+        if not ok or not computed then return end
+        md5 = computed
+        ctx.state:rememberFile(file, md5)
+    end
+
+    local cand = ctx.candidates[md5]
+    if cand then
+        cand.file = cand.file or file
+        return
+    end
+
+    local title, authors
+    if ctx.book_info_manager then
+        local ok, info = pcall(ctx.book_info_manager.getBookInfo, ctx.book_info_manager, file, false)
+        if ok and type(info) == "table" then
+            if type(info.title) == "string" and info.title ~= "" then title = info.title end
+            if type(info.authors) == "string" and info.authors ~= "" then authors = info.authors end
+        end
+    end
+    if not title then
+        title = file:gsub(".*/", ""):gsub("%.[^.]+$", "")
+    end
+    ctx.candidates[md5] = { file = file, source = "file", title = title, authors = authors }
+end
+
+local function stepEnumerateLibrary(ctx)
+    local root = libraryRoot()
+    local registry_ok, DocumentRegistry = pcall(require, "document/documentregistry")
+    if not root or not registry_ok then
+        return step(ctx, ctx.steps.match)
+    end
+    local info_ok, BookInfoManager = pcall(require, "bookinfomanager")
+    ctx.book_info_manager = info_ok and BookInfoManager or nil
+
+    local files = listLibraryFiles(root, function(path)
+        local ok, provider = pcall(DocumentRegistry.hasProvider, DocumentRegistry, path)
+        return ok and provider
+    end)
+    logger.info("BookOrbit: library scan found", #files, "book files in", root)
+
+    forEachChunk(ctx, files, libraryEntry, {
+        elapsed_key = "enumerate_ms",
+        progress = function(chunk_ctx, done, total)
+            setProgress(chunk_ctx, T(_("BookOrbit sync: scanning library (%1/%2)"), done, total))
+        end,
+    }, function()
+        ctx.book_info_manager = nil
         step(ctx, ctx.steps.match)
     end)
 end
@@ -1314,6 +1411,7 @@ function BookOrbitSweep.run(opts)
         enumerateStats = stepEnumerateStats,
         enumerateCandidates = stepEnumerateCandidates,
         enumerateHistory = stepEnumerateHistory,
+        enumerateLibrary = stepEnumerateLibrary,
         match = stepMatch,
         matchNext = stepMatchNext,
         statsNext = stepStatsNext,

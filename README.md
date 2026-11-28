@@ -20,6 +20,8 @@
 - Requests authenticate with `Authorization: Bearer <token>` instead of the username and md5 password, and carry
   `CF-Access-Client-Id` / `CF-Access-Client-Secret` when the service token is set. Without the file the plugin logs
   in as before.
+- A full sync also scans the home folder and sends every book file, opened or not (title and authors from the
+  CoverBrowser cache, else the file name), so the whole library reaches the server, not only books with statistics.
 - The upstream mirror sync workflow is removed, so the fork is never overwritten.
 
 ---
