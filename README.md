@@ -1,3 +1,29 @@
+# BookOrbit KOReader Plugin — Second Brain fork
+
+> This is a modified version of BookOrbit and is not an official BookOrbit release.
+> Modified on 2026-11-28 from BookOrbit KOReader plugin 1.7.0 (BookOrbit v3.4.0).
+> Original project: <https://github.com/bookorbit/bookorbit>
+
+## What this fork changes
+
+- A persistent connection file, `koreader/settings/bookorbit_server.lua`, read on every start (copy it over SSH):
+
+  ```lua
+  return {
+      server_url = "https://example.com/secret-path",
+      token = "...",
+      cf_access_client_id = "...",     -- optional: Cloudflare Access service token
+      cf_access_client_secret = "...",
+  }
+  ```
+
+- Requests authenticate with `Authorization: Bearer <token>` instead of the username and md5 password, and carry
+  `CF-Access-Client-Id` / `CF-Access-Client-Secret` when the service token is set. Without the file the plugin logs
+  in as before.
+- The upstream mirror sync workflow is removed, so the fork is never overwritten.
+
+---
+
 # BookOrbit KOReader Plugin
 
 This repository is the automated distribution mirror for the BookOrbit KOReader plugin. Its purpose is to make the plugin available as a standalone distribution and discoverable by KOReader plugin catalogs such as [Storefront](https://github.com/ultimatejimmy/storefront.koplugin) and [Appstore](https://github.com/omer-faruq/appstore.koplugin).
